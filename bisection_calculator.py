@@ -3,21 +3,90 @@ Numerical Calculator (GUI) - Bisection & False Position
 Run:  python bisection_calculator.py        (no extra libraries needed)
 """
 import math
+import ast
+import operator
 import tkinter as tk
 from tkinter import ttk, messagebox
 
 
 # ============================================================ the methods
+_BINARY_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+    ast.Mod: operator.mod,
+}
+_UNARY_OPERATORS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+_MATH_NAMES = {name: getattr(math, name) for name in dir(math) if not name.startswith("_")}
+
+
 def make_function(text):
-    """Turn text like 'x^3 - x - 2' into a Python function f(x)."""
-    text = text.replace("^", "**")
-    names = {k: getattr(math, k) for k in dir(math) if not k.startswith("_")}
-    return lambda x: eval(text, {"__builtins__": {}}, {**names, "x": x})
+    """Create a safe function for expressions containing x and supported math names."""
+    text = text.strip().replace("^", "**")
+    if not text:
+        raise ValueError("Enter a function.")
+    tree = ast.parse(text, mode="eval")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id != "x" and node.id not in _MATH_NAMES:
+                raise ValueError(f"Unknown name: {node.id}")
+        elif isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in _MATH_NAMES:
+                raise ValueError("Unsupported function.")
+            if node.keywords:
+                raise ValueError("Keyword arguments are not allowed.")
+        elif isinstance(node, (ast.Expression, ast.Constant, ast.BinOp, ast.UnaryOp,
+                               ast.Load, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow,
+                               ast.Mod, ast.UAdd, ast.USub)):
+            continue
+        else:
+            raise ValueError("Unsupported expression.")
+
+    def evaluate(node, x):
+        if isinstance(node, ast.Expression):
+            return evaluate(node.body, x)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (int, float)):
+                return node.value
+            raise ValueError("Only numbers and math expressions are allowed.")
+        if isinstance(node, ast.Name):
+            if node.id == "x":
+                return x
+            if node.id in _MATH_NAMES:
+                return _MATH_NAMES[node.id]
+            raise ValueError(f"Unknown name: {node.id}")
+        if isinstance(node, ast.BinOp) and type(node.op) in _BINARY_OPERATORS:
+            left = evaluate(node.left, x)
+            right = evaluate(node.right, x)
+            return _BINARY_OPERATORS[type(node.op)](left, right)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPERATORS:
+            return _UNARY_OPERATORS[type(node.op)](evaluate(node.operand, x))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id not in _MATH_NAMES or node.keywords:
+                raise ValueError(f"Unknown or unsupported function: {node.func.id}")
+            args = [evaluate(arg, x) for arg in node.args]
+            return _MATH_NAMES[node.func.id](*args)
+        raise ValueError("Unsupported expression.")
+
+    def function(x):
+        value = evaluate(tree, x)
+        if not math.isfinite(value):
+            raise ValueError("The function returned NaN or Infinity.")
+        return value
+
+    return function
 
 
 def check_interval(f, a, b):
     """Convergence condition (both methods): f(a)*f(b) < 0.  Returns (ok, message)."""
     fa, fb = f(a), f(b)
+    if fa == 0:
+        return True, f"OK: f(a) = 0, so a = {a:g} is an exact root."
+    if fb == 0:
+        return True, f"OK: f(b) = 0, so b = {b:g} is an exact root."
     if fa * fb >= 0:
         return False, f"FAILED: f(a)*f(b) = {fa * fb:.4g} is not < 0, no root guaranteed in [a, b]."
     return True, f"OK: f(a)*f(b) < 0  (f(a) = {fa:.4g}, f(b) = {fb:.4g}), a root exists."
@@ -29,14 +98,22 @@ def bisection(f, a, b, eps, max_iter=100):
     msgs, table = [msg], []
     if not ok:
         return None, table, msgs
+    fa, fb = f(a), f(b)
+    if fa == 0:
+        return a, table, msgs
+    if fb == 0:
+        return b, table, msgs
     msgs.append(f"Iterations needed: n >= log((b-a)/eps) / log 2 = "
                 f"{math.ceil(math.log((b - a) / eps) / math.log(2))}")
-    fa, c_prev = f(a), None
+    fa, c_prev = fa, None
     for n in range(1, max_iter + 1):
         c = (a + b) / 2                         # midpoint
         fc = f(c)
         err = abs(c - c_prev) if c_prev is not None else None
         table.append((n, a, b, c, fc, err))
+        if fc == 0:
+            msgs.append(f"Stopped at iteration {n}: f(c) = 0")
+            return c, table, msgs
         if err is not None and err <= eps:      # stopping rule
             msgs.append(f"Stopped at iteration {n}: |c_n - c_(n-1)| <= {eps}")
             return c, table, msgs
@@ -56,12 +133,22 @@ def false_position(f, a, b, eps, max_iter=100):
     if not ok:
         return None, table, msgs
     fa, fb, xs_prev = f(a), f(b), None
+    if fa == 0:
+        return a, table, msgs
+    if fb == 0:
+        return b, table, msgs
     for n in range(1, max_iter + 1):
+        if fb == fa:
+            msgs.append("Stopped: f(a) and f(b) have equal values.")
+            return None, table, msgs
         xs = (a * fb - b * fa) / (fb - fa)      # where the line (a,f(a))-(b,f(b)) hits x-axis
         fxs = f(xs)
         err = abs(xs - xs_prev) if xs_prev is not None else None
         table.append((n, a, b, xs, fxs, err))
-        if fxs == 0 or (err is not None and err <= eps):   # stopping rule
+        if fxs == 0:
+            msgs.append(f"Stopped at iteration {n}: f(x_s) = 0")
+            return xs, table, msgs
+        if err is not None and err <= eps:
             msgs.append(f"Stopped at iteration {n}: |x_n - x_(n-1)| <= {eps}")
             return xs, table, msgs
         if fa * fxs < 0:                        # root in [a, xs]
@@ -190,6 +277,10 @@ class App(tk.Tk):
             d = int(self.entries["Decimals ="].get())
             if a >= b or eps <= 0:
                 raise ValueError("need a < b and tolerance > 0")
+            if d < 0 or d > 12:
+                raise ValueError("Decimals must be between 0 and 12")
+            if not all(math.isfinite(value) for value in (a, b, eps)):
+                raise ValueError("a, b, and tolerance must be finite numbers")
             root, table, msgs = method(f, a, b, eps)
         except Exception as ex:
             self.clear_output()
